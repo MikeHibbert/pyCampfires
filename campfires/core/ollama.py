@@ -7,7 +7,10 @@ including support for chat completions and model management.
 
 import asyncio
 import json
+import re
+import json
 import logging
+import os
 from typing import Dict, List, Optional, Any, Union
 from ..mcp.protocol import MCPProtocol
 from dataclasses import dataclass, field
@@ -40,16 +43,40 @@ class OllamaConfig:
     # Custom options for model
     options: Dict[str, Any] = field(default_factory=dict)
     
+    # Bearer auth (e.g. Ollama Cloud at https://ollama.com)
+    api_key: Optional[str] = None
+
+    # Wire protocol: "ollama" (native /api/*) or "openai" (/chat/completions).
+    # Auto-detected from the base URL when empty: any */v1 base is an
+    # OpenAI-compatible gateway (OpenScale, OpenRouter, cheap-inference, ...).
+    # A service adaptor is just an endpoint + a key - the URL says the rest.
+    protocol: str = ""
+
     def __post_init__(self):
         """Validate configuration after initialization."""
         if not self.base_url.startswith(('http://', 'https://')):
             raise ValueError("base_url must start with http:// or https://")
+        # WHY (Mike Hibbert, 30 Dec 2026): the chat lane points at OpenAI-
+        # compatible gateways; protocol must follow the endpoint, and aiohttp
+        # requires the trailing slash on session base_url.
+        if not self.base_url.endswith('/'):
+            self.base_url = self.base_url + '/'
+        _p = (self.protocol or "").strip().lower()
+        if not _p:
+            _p = "openai" if re.search(r"/v1/?$", self.base_url) else "ollama"
+        if _p not in ("ollama", "openai"):
+            raise ValueError("protocol must be 'ollama' or 'openai'")
+        self.protocol = _p
         
         if self.temperature < 0 or self.temperature > 2:
             raise ValueError("temperature must be between 0 and 2")
         
         if self.max_tokens is not None and self.max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
+        
+        # Fall back to environment-provided API key
+        if not self.api_key:
+            self.api_key = os.getenv("OLLAMA_CLOUD_API_KEY") or os.getenv("OLLAMA_API_KEY")
 
 
 class OllamaClient:
@@ -92,6 +119,13 @@ class OllamaClient:
         """Async context manager exit."""
         await self.close_session()
 
+    def _get_headers(self) -> Dict[str, str]:
+        """Build request headers, adding Bearer auth when an API key is set."""
+        headers: Dict[str, str] = {}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return headers
+
     async def _make_request(self, endpoint: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Make HTTP request to Ollama API."""
         if self.session is None or self.session.closed:
@@ -99,10 +133,15 @@ class OllamaClient:
 
         url = f"{self.config.base_url}/api/{endpoint}"
 
+        # WHY (30 Dec 2026): gateways like OpenScale/OpenRouter serve
+        # /chat/completions, not ollama-native /api/chat|generate|show.
+        if self.config.protocol == "openai" and endpoint in ("chat", "generate", "show"):
+            return await self._make_openai_request(endpoint, data)
+
         try:
             self.stats['requests_made'] += 1
 
-            async with self.session.post(url, json=data) as response:
+            async with self.session.post(url, json=data, headers=self._get_headers()) as response:
                 # Use raise_for_status to align with test mocks
                 if hasattr(response, 'raise_for_status'):
                     response.raise_for_status()
@@ -122,14 +161,20 @@ class OllamaClient:
             if self.session is None or self.session.closed:
                 await self.start_session()
             url = f"{self.config.base_url}/api/tags"
+            if self.config.protocol == "openai":
+                url = f"{self.config.base_url.rstrip('/')}/models"
 
-            async with self.session.get(url) as response:
+            async with self.session.get(url, headers=self._get_headers()) as response:
                 if hasattr(response, 'raise_for_status'):
                     response.raise_for_status()
                 result = response.json()
                 if asyncio.iscoroutine(result):
                     result = await result
-                return result.get('models', [])
+                models = result.get("models")
+                if models is None:
+                    # OpenAI-compatible /models: {"data": [{"id": ...}]}
+                    models = [{"name": m.get("id", "")} for m in (result.get("data") or [])]
+                return models
 
         except Exception as e:
             self.stats['errors'] += 1
@@ -147,6 +192,74 @@ class OllamaClient:
         except Exception as e:
             logger.error(f"Failed to pull model {model_name}: {e}")
             return False
+
+    # ── OpenAI-compatible protocol bridge ────────────────────────────
+    # Translates HERE so every call site keeps its shape: replies are mapped
+    # back to the ollama structures those callers parse.
+
+    def _openai_payload(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Map an ollama-shaped request onto an OpenAI chat completion."""
+        opts = data.get("options") or {}
+        msgs = data.get("messages") or []
+        if not msgs and data.get("prompt") is not None:
+            msgs = [{"role": "user", "content": data["prompt"]}]
+        payload: Dict[str, Any] = {
+            "model": data.get("model") or self.config.model,
+            "messages": msgs,
+            "stream": False,
+            "temperature": opts.get("temperature", self.config.temperature),
+        }
+        max_tok = opts.get("num_predict") or self.config.max_tokens
+        if max_tok:
+            payload["max_tokens"] = max_tok
+        return payload
+
+    async def _make_openai_request(self, endpoint: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """POST {base}/chat/completions and map the reply to an ollama shape."""
+        if self.session is None or self.session.closed:
+            await self.start_session()
+        base = self.config.base_url.rstrip("/")
+        try:
+            self.stats['requests_made'] += 1
+            payload = self._openai_payload(data or {})
+            if endpoint == "show":
+                # ollama "show" is an existence probe for callers here.
+                payload["max_tokens"] = 1
+            async with self.session.post(
+                    f"{base}/chat/completions", json=payload,
+                    headers=self._get_headers()) as response:
+                if hasattr(response, 'raise_for_status'):
+                    response.raise_for_status()
+                result = response.json()
+                if asyncio.iscoroutine(result):
+                    result = await result
+        except Exception as e:
+            self.stats['errors'] += 1
+            logger.error(f"OpenAI-compatible request failed: {e}")
+            raise
+        msg = ((result.get("choices") or [{}])[0].get("message") or {})
+        content = msg.get("content") or ""
+        if endpoint == "generate":
+            out: Dict[str, Any] = {"response": content}
+        else:
+            inner: Dict[str, Any] = {"content": content}
+            tcs = []
+            for tc in (msg.get("tool_calls") or []):
+                fn = tc.get("function", {}) or {}
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {"_raw": args}
+                tcs.append({"id": tc.get("id", ""),
+                            "function": {"name": fn.get("name", ""), "arguments": args}})
+            inner["tool_calls"] = tcs
+            out = {"message": inner}
+        usage = result.get("usage") or {}
+        if usage.get("completion_tokens"):
+            out["eval_count"] = usage["completion_tokens"]
+        return out
 
     async def generate(self, prompt: str, model: Optional[str] = None, temperature: Optional[float] = None, max_tokens: Optional[int] = None) -> str:
         """Generate text completion using Ollama."""

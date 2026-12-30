@@ -35,7 +35,8 @@ class OllamaMCPProtocol(MCPProtocol):
             base_url = cfg.get('ollama_base_url', 'http://localhost:11434')
             model = cfg.get('ollama_model', 'llama2')
             timeout = cfg.get('ollama_timeout', 30)
-            self.ollama_config = OllamaConfig(base_url=base_url, model=model, timeout=timeout)
+            api_key = cfg.get('api_key') or cfg.get('ollama_api_key')
+            self.ollama_config = OllamaConfig(base_url=base_url, model=model, timeout=timeout, api_key=api_key)
         else:
             super().__init__(transport, campfire_name=campfire_name)
             self.ollama_config = ollama_config
@@ -172,7 +173,8 @@ class OllamaMCPProtocol(MCPProtocol):
         base_url = cfg.get('base_url', self.ollama_config.base_url if self.ollama_config else 'http://localhost:11434')
         model = cfg.get('model', self.ollama_config.model if self.ollama_config else 'llama2')
         timeout = cfg.get('timeout', self.ollama_config.timeout if self.ollama_config else 30)
-        self.ollama_config = OllamaConfig(base_url=base_url, model=model, timeout=timeout)
+        api_key = cfg.get('api_key', self.ollama_config.api_key if self.ollama_config else None)
+        self.ollama_config = OllamaConfig(base_url=base_url, model=model, timeout=timeout, api_key=api_key)
         self.ollama_client = OllamaClient(self.ollama_config)
         return MCPMessage(
             channel=message.channel,
