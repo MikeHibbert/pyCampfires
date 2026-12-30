@@ -1,3 +1,16 @@
+
+## 0.4.5 (2026-12-30)
+
+- **OpenAI-compatible protocol for `OllamaClient`** (Mike Hibbert directive: a service
+  adaptor is just an endpoint + a key): `OllamaConfig.protocol` auto-detected from the
+  base URL (`*/v1*` -> openai, else ollama-native; override-able); aiohttp trailing
+  slash normalized. `_make_request` translates chat/generate/show to
+  `{base}/chat/completions` and `list_models` to `{base}/models`, mapping replies back
+  to the ollama shapes every caller parses (message.content/tool_calls, response,
+  eval_count). NO call-site changes.
+- Synced the repo to the deployed 0.4.4 wheel state (repo had drifted behind the image).
+- Witnessed incidents: OpenScale base + /api/chat -> 404; silent fallback billing
+  ollama.com; canned "context wall" replies masking transport failures.
 # Changelog
 
 ## [0.4.3] - 2026-03-26

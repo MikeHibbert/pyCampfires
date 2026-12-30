@@ -5,7 +5,7 @@ A Python framework for orchestrating multimodal Large Language Models (LLMs)
 and tools to achieve emergent, task-driven behavior.
 """
 
-__version__ = "0.4.3"
+__version__ = "0.4.5"
 __author__ = "Campfires Team"
 
 # Core components
