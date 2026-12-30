@@ -8,6 +8,7 @@ including support for chat completions and model management.
 import asyncio
 import json
 import logging
+import os
 from typing import Dict, List, Optional, Any, Union
 from ..mcp.protocol import MCPProtocol
 from dataclasses import dataclass, field
@@ -40,6 +41,9 @@ class OllamaConfig:
     # Custom options for model
     options: Dict[str, Any] = field(default_factory=dict)
     
+    # Bearer auth (e.g. Ollama Cloud at https://ollama.com)
+    api_key: Optional[str] = None
+    
     def __post_init__(self):
         """Validate configuration after initialization."""
         if not self.base_url.startswith(('http://', 'https://')):
@@ -50,6 +54,10 @@ class OllamaConfig:
         
         if self.max_tokens is not None and self.max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
+        
+        # Fall back to environment-provided API key
+        if not self.api_key:
+            self.api_key = os.getenv("OLLAMA_CLOUD_API_KEY") or os.getenv("OLLAMA_API_KEY")
 
 
 class OllamaClient:
@@ -92,6 +100,13 @@ class OllamaClient:
         """Async context manager exit."""
         await self.close_session()
 
+    def _get_headers(self) -> Dict[str, str]:
+        """Build request headers, adding Bearer auth when an API key is set."""
+        headers: Dict[str, str] = {}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return headers
+
     async def _make_request(self, endpoint: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Make HTTP request to Ollama API."""
         if self.session is None or self.session.closed:
@@ -102,7 +117,7 @@ class OllamaClient:
         try:
             self.stats['requests_made'] += 1
 
-            async with self.session.post(url, json=data) as response:
+            async with self.session.post(url, json=data, headers=self._get_headers()) as response:
                 # Use raise_for_status to align with test mocks
                 if hasattr(response, 'raise_for_status'):
                     response.raise_for_status()
@@ -123,7 +138,7 @@ class OllamaClient:
                 await self.start_session()
             url = f"{self.config.base_url}/api/tags"
 
-            async with self.session.get(url) as response:
+            async with self.session.get(url, headers=self._get_headers()) as response:
                 if hasattr(response, 'raise_for_status'):
                     response.raise_for_status()
                 result = response.json()
